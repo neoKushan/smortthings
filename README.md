@@ -42,7 +42,9 @@ devices that use **OCF/CoAP** local control. Not every Samsung appliance uses th
 not every device can show a key:
 
 - **OCF devices** (most soundbars, TVs, ovens, fridges, washers, robot vacuums) — a key is stored
-  locally once the device is onboarded from this phone, and the patch can show it. ✅
+  locally once the device is onboarded from this phone, and the patch can show it. ✅ For **TVs and
+  soundbars**, whose cloud device id differs from their internal OCF id, the patch resolves the two
+  from the app's own device data, so their key is matched automatically.
 - **Non-OCF (STDK/MQTT) devices** — notably **cooktops** (e.g. the Samsung NZ-series) — never store
   an OCF `OwnerPSK`, so there is nothing for this patch to read. ❌ For these, see
   **[thingslocal-bridge](https://github.com/jmguzik/thingslocal-bridge)**, a separate project for
