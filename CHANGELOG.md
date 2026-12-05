@@ -1,3 +1,13 @@
+## [1.7.0](https://github.com/neoKushan/smortthings/compare/v1.6.1...v1.7.0) (2026-12-05)
+
+### ✨ New Features
+
+* match TV/soundbar keys via cloud-deviceId -> OCF di resolution ([78ba91f](https://github.com/neoKushan/smortthings/commit/78ba91fa53924a87c8d917b303989b739ebfdbab))
+
+### 🐛 Bug Fixes
+
+* stop device discovery crashing on Samsung phones ([b675c64](https://github.com/neoKushan/smortthings/commit/b675c64308a081da1f1bcef895d5e3cc94445dd4))
+
 ## [1.6.1](https://github.com/neoKushan/smortthings/compare/v1.6.0...v1.6.1) (2026-12-05)
 
 ### 🐛 Bug Fixes
