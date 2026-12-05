@@ -58,7 +58,7 @@ public final class DtEditRow {
 
             LinearLayout section = (cred != null)
                 ? buildSection(ctx, cred[0], cred[1])
-                : buildEmptySection(ctx);
+                : buildEmptySection(ctx, DtStore.hasAnyCred(ctx));
             section.setTag(TAG);
             container.addView(section);
             DtLog.i("edit row: haveKey=" + (cred != null));
@@ -67,8 +67,13 @@ public final class DtEditRow {
         }
     }
 
-    /** Shown when no validated key exists for this device — confirms the patch is active. */
-    private static LinearLayout buildEmptySection(Context ctx) {
+    /**
+     * Shown when no validated key exists for this device — confirms the patch is active.
+     * {@code haveOtherKeys} distinguishes the two no-key states: if the patch holds keys for
+     * other devices but not this one, this device is almost certainly non-OCF (e.g. a cooktop,
+     * which uses STDK/MQTT and stores no OCF OwnerPSK) and can't be read here.
+     */
+    private static LinearLayout buildEmptySection(Context ctx, boolean haveOtherKeys) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(ctx, 16);
@@ -81,7 +86,11 @@ public final class DtEditRow {
         box.addView(header);
 
         TextView msg = new TextView(ctx);
-        msg.setText("No local key for this device yet.");
+        msg.setText(haveOtherKeys
+            ? "No local key for this device. Keys were found for your other devices, so this one "
+                + "is likely a non-OCF device (e.g. a cooktop) that stores no local OCF key \u2014 "
+                + "this patch can't read those. See the project README."
+            : "No local key for this device yet.");
         msg.setTextSize(12);
         msg.setTextColor(0xFF9E9E9E);
         msg.setPadding(0, dp(ctx, 4), 0, 0);

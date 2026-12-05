@@ -32,4 +32,18 @@ final class DtStore {
         } catch (Throwable t) { DtLog.w("getCred", t); return null; }
     }
 
+    /**
+     * @return true if we hold at least one recovered credential for ANY device. Used to tell
+     * "the patch found no keys at all" apart from "it found keys, just not for this device"
+     * (the latter points at a non-OCF device, e.g. a cooktop, that stores no OCF OwnerPSK).
+     */
+    static boolean hasAnyCred(Context c) {
+        try {
+            for (String k : prefs(c).getAll().keySet()) {
+                if (k.startsWith(CRED)) return true;
+            }
+            return false;
+        } catch (Throwable t) { DtLog.w("hasAnyCred", t); return false; }
+    }
+
 }
