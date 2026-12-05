@@ -2,6 +2,8 @@ package biz.kushan.ltkey;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Our own private storage (never touches the app's data): recovered OwnerPSK credentials keyed by
@@ -62,6 +64,17 @@ final class DtStore {
             }
             return sb.toString();
         } catch (Throwable t) { DtLog.w("storedDis", t); return ""; }
+    }
+
+    /** @return the device ids (OCF di) we hold a credential for. Device UUIDs only, no secrets. */
+    static List<String> storedDiList(Context c) {
+        List<String> out = new ArrayList<>();
+        try {
+            for (String k : prefs(c).getAll().keySet()) {
+                if (k.startsWith(CRED)) out.add(k.substring(CRED.length()));
+            }
+        } catch (Throwable t) { DtLog.w("storedDiList", t); }
+        return out;
     }
 
 }

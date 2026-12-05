@@ -34,13 +34,24 @@ public final class DtEditRow {
             if (!(root instanceof ViewGroup)) return;
             ViewGroup rootVg = (ViewGroup) root;
 
-            // For OCF devices the SmartThings cloud deviceId IS the OCF di (subjectuuid) the
-            // credential is stored under, so look it up directly. No exact match → no key is
-            // shown for this device (never borrow another device's key).
+            // Primary: for most OCF devices the SmartThings cloud deviceId IS the OCF di the key is
+            // stored under, so look it up directly.
             String[] cred = null;
             if (cloudDeviceId != null) {
                 String[] c = DtStore.getCred(ctx, cloudDeviceId);
                 if (c != null && c[0] != null && c[1] != null && !c[1].isEmpty()) cred = c;
+
+                // Fallback: TVs/soundbars report a cloud deviceId that differs from their OCF di, so
+                // the key is filed under the di, not the cloud id. Resolve the di from the app's own
+                // device mapping and retry. Never borrows another device's key — the di must be one
+                // we hold a key for AND the app itself links it to this exact cloud device.
+                if (cred == null) {
+                    String di = DtDeviceMap.resolveDi(ctx, cloudDeviceId, DtStore.storedDiList(ctx));
+                    if (di != null) {
+                        String[] c2 = DtStore.getCred(ctx, di);
+                        if (c2 != null && c2[0] != null && c2[1] != null && !c2[1].isEmpty()) cred = c2;
+                    }
+                }
             }
 
             // Remove any section we added on a previous pass, then render the current state.
