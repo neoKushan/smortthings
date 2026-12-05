@@ -38,24 +38,42 @@ final class DtDeviceMap {
         }
         try {
             File dbDir = ctx.getDatabasePath("x").getParentFile();   // /data/data/<pkg>/databases
-            if (dbDir == null || !dbDir.isDirectory()) return null;
+            if (dbDir == null || !dbDir.isDirectory()) { DtLog.i("resolveDi: no db dir"); return null; }
 
             File[] files = dbDir.listFiles();
-            if (files == null) return null;
+            if (files == null) { DtLog.i("resolveDi: db dir unreadable"); return null; }
 
+            int scanned = 0;
             String found = null;
             for (File f : files) {
                 if (f == null || !f.isFile()) continue;
                 String n = f.getName();
                 // Skip WAL/SHM/journal sidecars and obvious non-db files.
                 if (n.endsWith("-wal") || n.endsWith("-shm") || n.endsWith("-journal") || n.endsWith(".lock")) continue;
+                scanned++;
 
                 String hit = scanDb(f, cloudDeviceId, candidateDis);
                 if (hit != null) {
                     if (found == null) {
                         found = hit;
                     } else if (!found.equals(hit)) {
+                        DtLog.i("resolveDi: ambiguous across dbs, refusing");
                         return null;   // ambiguous across databases — refuse to guess
+                    }
+                }
+            }
+            DtLog.i("resolveDi: scannedDbs=" + scanned + " candidates=" + candidateDis.size()
+                + " result=" + (found == null ? "none" : found));
+            if (found == null) {
+                // Reverse diagnostic: the cloud id resolved nothing, so log where each di we hold a
+                // key for actually lives and what sits beside it — reveals whether the link exists in
+                // a plain db at all and under which table/columns, without dumping personal data.
+                for (String di : candidateDis) {
+                    for (File f : files) {
+                        if (f == null || !f.isFile()) continue;
+                        String nn = f.getName();
+                        if (nn.endsWith("-wal") || nn.endsWith("-shm") || nn.endsWith("-journal") || nn.endsWith(".lock")) continue;
+                        scanDb(f, di, java.util.Collections.singletonList(cloudDeviceId));
                     }
                 }
             }
@@ -79,7 +97,7 @@ final class DtDeviceMap {
                     String table = tables.getString(0);
                     if (table == null || table.startsWith("sqlite_") || table.startsWith("android_")
                         || table.startsWith("room_")) continue;
-                    String hit = scanTable(db, table, cloudDeviceId, candidateDis);
+                    String hit = scanTable(db, dbFile.getName(), table, cloudDeviceId, candidateDis);
                     if (hit != null) {
                         if (found == null) found = hit;
                         else if (!found.equals(hit)) return null;   // ambiguous within this db
@@ -97,7 +115,7 @@ final class DtDeviceMap {
     }
 
     /** In one table, find rows where any column equals cloudDeviceId; return a co-located candidate di. */
-    private static String scanTable(SQLiteDatabase db, String table, String cloudDeviceId, List<String> candidateDis) {
+    private static String scanTable(SQLiteDatabase db, String dbName, String table, String cloudDeviceId, List<String> candidateDis) {
         String[] cols;
         Cursor probe = null;
         try {
@@ -123,23 +141,47 @@ final class DtDeviceMap {
         try {
             rows = db.rawQuery("SELECT * FROM \"" + table + "\" WHERE " + where + " LIMIT 50", args);
             int count = rows.getColumnCount();
-            String found = null;
             while (rows.moveToNext()) {
+                // Diagnostic: the cloud id is in this row — log the table and any UUID-shaped siblings,
+                // so we can see where the app links this device and under what id its key would be.
+                StringBuilder uuids = new StringBuilder();
+                String found = null;
                 for (int i = 0; i < count; i++) {
                     String v;
                     try { v = rows.getString(i); } catch (Throwable t) { continue; }
                     if (v == null || v.equals(cloudDeviceId)) continue;
+                    if (looksLikeUuid(v)) {
+                        if (uuids.length() > 0) uuids.append(',');
+                        uuids.append(v);
+                    }
                     if (candidateDis.contains(v)) {
                         if (found == null) found = v;
-                        else if (!found.equals(v)) return null;   // two different keys in one row — refuse
+                        else if (!found.equals(v)) { found = null; break; }   // two keys in one row — refuse
                     }
                 }
+                DtLog.i("resolveDi: needle=" + cloudDeviceId + " @ " + dbName + "." + table + " siblings=[" + uuids + "]"
+                    + (found != null ? " MATCH=" + found : ""));
+                if (found != null) return found;
             }
-            return found;
+            return null;
         } catch (Throwable t) {
             return null;
         } finally {
             if (rows != null) rows.close();
         }
+    }
+
+    /** Loose 8-4-4-4-12 hex UUID shape check, for safe diagnostic logging of co-located ids only. */
+    private static boolean looksLikeUuid(String s) {
+        if (s == null || s.length() != 36) return false;
+        for (int i = 0; i < 36; i++) {
+            char c = s.charAt(i);
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (c != '-') return false;
+            } else if (Character.digit(c, 16) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 }
