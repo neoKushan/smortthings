@@ -1,3 +1,9 @@
+## [1.6.1](https://github.com/neoKushan/smortthings/compare/v1.6.0...v1.6.1) (2026-12-05)
+
+### 🐛 Bug Fixes
+
+* log device id vs stored di(s) when a device shows no key ([c94869f](https://github.com/neoKushan/smortthings/commit/c94869fa8b2aea8962d7b2ed91bf7ed8db0ead8a))
+
 ## [1.6.0](https://github.com/neoKushan/smortthings/compare/v1.5.0...v1.6.0) (2026-12-05)
 
 ### ✨ New Features
