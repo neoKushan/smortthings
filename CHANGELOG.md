@@ -1,3 +1,9 @@
+## [1.7.1](https://github.com/neoKushan/smortthings/compare/v1.7.0...v1.7.1) (2026-12-05)
+
+### 🐛 Bug Fixes
+
+* log resolveDi scan (dbs, co-located UUIDs) to diagnose unresolved di ([7049589](https://github.com/neoKushan/smortthings/commit/7049589fe4f869b41662e467c8ca9ed6e16589f6))
+
 ## [1.7.0](https://github.com/neoKushan/smortthings/compare/v1.6.1...v1.7.0) (2026-12-05)
 
 ### ✨ New Features
