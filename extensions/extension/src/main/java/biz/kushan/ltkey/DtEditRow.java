@@ -61,7 +61,15 @@ public final class DtEditRow {
                 : buildEmptySection(ctx, DtStore.hasAnyCred(ctx));
             section.setTag(TAG);
             container.addView(section);
-            DtLog.i("edit row: haveKey=" + (cred != null));
+            if (cred != null) {
+                DtLog.i("edit row: haveKey=true");
+            } else {
+                // Diagnostics: compare this device's cloud id to the di(s) we hold a key for.
+                // A mismatch here (we have a key, but under a different di) is the cloudDeviceId
+                // != OCF di case. di/cloudDeviceId are device UUIDs, not secrets.
+                DtLog.i("edit row: haveKey=false; thisDeviceId=" + cloudDeviceId
+                    + "; storedDis=[" + DtStore.storedDis(ctx) + "]");
+            }
         } catch (Throwable t) {
             DtLog.w("add row failed", t);                        // host screen stays stock
         }

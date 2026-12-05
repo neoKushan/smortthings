@@ -46,4 +46,22 @@ final class DtStore {
         } catch (Throwable t) { DtLog.w("hasAnyCred", t); return false; }
     }
 
+    /**
+     * @return the device ids (OCF di) we hold a credential for, comma-joined. Diagnostics only:
+     * di is a device UUID, not a secret — the identity and PSK are never included or logged.
+     * Used to compare against the Edit screen's cloud deviceId when a device shows no key.
+     */
+    static String storedDis(Context c) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (String k : prefs(c).getAll().keySet()) {
+                if (k.startsWith(CRED)) {
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(k.substring(CRED.length()));
+                }
+            }
+            return sb.toString();
+        } catch (Throwable t) { DtLog.w("storedDis", t); return ""; }
+    }
+
 }
