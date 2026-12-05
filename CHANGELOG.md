@@ -4,6 +4,12 @@
 
 * distinguish non-OCF devices in the no-key message ([f0e6e8b](https://github.com/neoKushan/smortthings/commit/f0e6e8b69852b21cce704ff04f6e735e88d6563b))
 
+## [1.6.0](https://github.com/neoKushan/smortthings/compare/v1.5.0...v1.6.0) (2026-12-05)
+
+### ✨ New Features
+
+* distinguish non-OCF devices in the no-key message ([f0e6e8b](https://github.com/neoKushan/smortthings/commit/f0e6e8b69852b21cce704ff04f6e735e88d6563b))
+
 ## [1.5.0](https://github.com/neoKushan/smortthings/compare/v1.4.0...v1.5.0) (2026-11-27)
 
 ### ✨ New Features
