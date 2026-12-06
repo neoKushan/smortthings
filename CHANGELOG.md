@@ -1,3 +1,9 @@
+## [1.7.2](https://github.com/neoKushan/smortthings/compare/v1.7.1...v1.7.2) (2026-12-06)
+
+### 🐛 Bug Fixes
+
+* match cloud deviceId -> OCF di by normalised id (dashed or dashless) ([4a38c5c](https://github.com/neoKushan/smortthings/commit/4a38c5c2e6d4914e735b3bab8bcf97cb46916316))
+
 ## [1.7.1](https://github.com/neoKushan/smortthings/compare/v1.7.0...v1.7.1) (2026-12-05)
 
 ### 🐛 Bug Fixes
