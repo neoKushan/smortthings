@@ -1,3 +1,9 @@
+## [1.8.1](https://github.com/neoKushan/smortthings/compare/v1.8.0...v1.8.1) (2026-12-06)
+
+### 🐛 Bug Fixes
+
+* SmartThings 1.8.55.6 support — Samsung device gate slot moved mm.e → om.e ([d234f52](https://github.com/neoKushan/smortthings/commit/d234f524f7e30adb0642f1236c2f9e7b92e06f02))
+
 ## [1.8.0](https://github.com/neoKushan/smortthings/compare/v1.7.2...v1.8.0) (2026-12-06)
 
 ### ✨ New Features
