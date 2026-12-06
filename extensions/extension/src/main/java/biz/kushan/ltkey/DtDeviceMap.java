@@ -5,188 +5,246 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Resolves the OCF {@code di} of the device shown on the Edit screen from its SmartThings cloud
- * deviceId, so a harvested OwnerPSK can be matched to a device whose cloud deviceId differs from its
- * OCF di (e.g. TVs and soundbars — {@code sct:1} media devices).
+ * {@code deviceId}, so a harvested OwnerPSK can be matched to a device whose cloud {@code deviceId}
+ * differs from its OCF {@code di} (e.g. {@code sct:1} TVs and soundbars).
  *
- * <p>SmartThings doesn't expose the OCF di in its native device model, but it records a
- * {@code cloud deviceId -> OCF di} link in its own plain-SQLite data. This finds it by a
- * self-discovering read: scan the app's databases for a row containing the edited device's cloud id
- * and return a {@code di} we hold a key for that appears in that same row. No table/column names are
- * baked in (version-proof), and ids are compared **normalised** (lowercased, dashes stripped) so a
- * dashless OCF id stored by the OCF layer still matches our dashed one. Safe: it only ever returns a
- * di we have a key for that the app itself links to this exact cloud device, so it can never surface
- * another device's key.
+ * <p>SmartThings does not persist the local OCF {@code di} in any of its SQLite tables for these
+ * devices — post-onboarding control goes via cloud REST / VD using the cloud {@code deviceId}.
+ * Instead, this bridges the two authoritatively via the device itself on the local Wi-Fi LAN:
+ * <ol>
+ *   <li>Read SmartThings device metadata ({@code datalayer.DeviceDomain},
+ *       {@code mediaoutput.DeviceDomain}, {@code BackgroundDeviceDomain}, {@code DeviceItem}, and
+ *       {@code NearbyDeviceItem}) read-only across {@code databases/}.</li>
+ *   <li>Bind a CoAP UDP socket to the active Wi-Fi {@link android.net.Network}, acquire a
+ *       {@link android.net.wifi.WifiManager.MulticastLock}, and probe the LAN via multicast
+ *       {@code GET /oic/d}, unicast hint IPs, and a directed local-/24 subnet-sweep fallback,
+ *       strictly filtering responders to {@code di}s we hold a harvested OwnerPSK for.</li>
+ *   <li>Match via {@link DtDeviceMatcher} (Tier 1 unique UUID/MAC/corroborated-IP, or Tier 2
+ *       multi-attribute hardware/name match with a two-sided uniqueness guard).</li>
+ * </ol>
  *
- * <p>All reads are read-only and fully guarded; any failure yields no match and the caller keeps its
- * stock behaviour. No secrets are read or logged — only device ids.
+ * <p>Must ONLY be called from a background thread (performs UDP/TCP LAN I/O). All reads are
+ * read-only and fully guarded; no secrets are read or logged.
  */
 final class DtDeviceMap {
 
     private DtDeviceMap() {}
 
     /**
-     * @return the OCF di (one of {@code candidateDis}, original form) that the app's databases
-     * co-locate with {@code cloudDeviceId}, or null if there is no single unambiguous match.
+     * @return the OCF {@code di} (one of {@code candidateDis}, original stored form) authoritatively
+     * linked to {@code cloudDeviceId}, or null if no unambiguous match is found.
      */
     static String resolveDi(Context ctx, String cloudDeviceId, List<String> candidateDis) {
-        if (cloudDeviceId == null || cloudDeviceId.isEmpty() || candidateDis == null || candidateDis.isEmpty()) {
+        if (cloudDeviceId == null || cloudDeviceId.isEmpty()
+                || candidateDis == null || candidateDis.isEmpty()) {
             return null;
         }
         try {
-            // Map each candidate di's normalised form back to its original (dashed) form.
-            Map<String, String> normToDi = new HashMap<>();
+            Map<String, String> normToOriginalDi = new HashMap<>();
             for (String di : candidateDis) {
-                String nd = normId(di);
-                if (nd != null) normToDi.put(nd, di);
+                String nd = DtDeviceMatcher.normUuid(di);
+                if (nd != null) normToOriginalDi.put(nd, di);
             }
-            if (normToDi.isEmpty()) return null;
+            if (normToOriginalDi.isEmpty()) return null;
 
-            String cloudNorm = normId(cloudDeviceId);
-
-            File dbDir = ctx.getDatabasePath("x").getParentFile();   // /data/data/<pkg>/databases
-            if (dbDir == null || !dbDir.isDirectory()) { DtLog.i("resolveDi: no db dir"); return null; }
-            File[] files = dbDir.listFiles();
-            if (files == null) { DtLog.i("resolveDi: db dir unreadable"); return null; }
-
-            int scanned = 0;
-            String found = null;
-            for (File f : files) {
-                if (f == null || !f.isFile() || isSidecar(f.getName())) continue;
-                scanned++;
-                String hit = scanDb(f, cloudDeviceId, cloudNorm, normToDi);
-                if (hit != null) {
-                    if (found == null) found = hit;
-                    else if (!found.equals(hit)) { DtLog.i("resolveDi: ambiguous, refusing"); return null; }
-                }
+            // 1. Assemble CloudProfiles + best-effort NearbyDeviceItem hint IPs from SQLite DBs.
+            Set<String> hintIps = new LinkedHashSet<>();
+            Map<String, DtDeviceMatcher.CloudProfile> profiles = readCloudProfiles(ctx, hintIps);
+            DtDeviceMatcher.CloudProfile target = findProfile(profiles, cloudDeviceId);
+            if (target == null) {
+                DtLog.i("resolveDi: no CloudProfile in DBs for " + cloudDeviceId);
+                return null;
             }
-            DtLog.i("resolveDi: scannedDbs=" + scanned + " candidates=" + candidateDis.size()
-                + " result=" + (found == null ? "none" : found));
-            return found;
+            if (target.deviceIp != null) hintIps.add(target.deviceIp);
+
+            // 2. Bind to active Wi-Fi Network, acquire MulticastLock, and probe LAN.
+            DtWifiNet wifi = DtWifiNet.detect(ctx);
+            wifi.acquireMulticastLock(ctx);
+            List<DtCoap.OcfDeviceInfo> lanCandidates;
+            try {
+                lanCandidates = DtCoap.probeLan(
+                        normToOriginalDi.keySet(),
+                        hintIps,
+                        wifi.localIpv4,
+                        wifi.prefixLength,
+                        wifi.socketBinder());
+            } finally {
+                wifi.releaseMulticastLock();
+            }
+
+            if (lanCandidates.isEmpty()) {
+                DtLog.i("resolveDi: 0 LAN OCF responders matched stored dis=" + candidateDis.size()
+                        + " (wifiIp=" + wifi.localIpv4 + ", hints=" + hintIps.size()
+                        + ", deviceType=" + target.ocfDeviceType + ", model=" + target.modelNumber + ")");
+                return null;
+            }
+
+            // 3. Authoritative two-tier match with two-sided uniqueness guard.
+            List<DtDeviceMatcher.CloudProfile> allProfiles = new ArrayList<>(profiles.values());
+            DtDeviceMatcher.MatchResult res = DtDeviceMatcher.match(target, allProfiles, lanCandidates);
+            if (res.di == null) {
+                DtLog.i("resolveDi: no match (" + res.reason + "); lanHits=" + lanCandidates.size()
+                        + " cloudProfiles=" + allProfiles.size());
+                return null;
+            }
+
+            String normMatched = DtDeviceMatcher.normUuid(res.di);
+            String originalDi = normMatched != null ? normToOriginalDi.get(normMatched) : null;
+            DtLog.i("resolveDi: MATCH " + cloudDeviceId + " -> " + originalDi
+                    + " (" + res.reason + ", lanHits=" + lanCandidates.size() + ")");
+            return originalDi;
         } catch (Throwable t) {
             DtLog.w("resolveDi", t);
             return null;
         }
     }
 
+    private static DtDeviceMatcher.CloudProfile findProfile(
+            Map<String, DtDeviceMatcher.CloudProfile> profiles, String cloudDeviceId) {
+        DtDeviceMatcher.CloudProfile direct = profiles.get(cloudDeviceId);
+        if (direct != null) return direct;
+        String norm = DtDeviceMatcher.normUuid(cloudDeviceId);
+        if (norm == null) return null;
+        for (DtDeviceMatcher.CloudProfile p : profiles.values()) {
+            if (norm.equals(DtDeviceMatcher.normUuid(p.cloudDeviceId))) return p;
+        }
+        return null;
+    }
+
+    /**
+     * Scan SmartThings's {@code databases/} directory read-only and merge rows from
+     * {@code DeviceDomain} (both datalayer & mediaoutput), {@code BackgroundDeviceDomain},
+     * {@code DeviceItem}, and {@code NearbyDeviceItem} into {@link DtDeviceMatcher.CloudProfile}s.
+     */
+    private static Map<String, DtDeviceMatcher.CloudProfile> readCloudProfiles(
+            Context ctx, Set<String> outHintIps) {
+        Map<String, DtDeviceMatcher.CloudProfile> profiles = new LinkedHashMap<>();
+        List<DtDeviceMatcher.NearbyRow> nearbyRows = new ArrayList<>();
+
+        File dbDir = ctx.getDatabasePath("x").getParentFile();
+        if (dbDir == null || !dbDir.isDirectory()) return profiles;
+        File[] files = dbDir.listFiles();
+        if (files == null) return profiles;
+
+        for (File f : files) {
+            if (f == null || !f.isFile() || isSidecar(f.getName())) continue;
+            SQLiteDatabase db = null;
+            try {
+                db = SQLiteDatabase.openDatabase(f.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+                if (hasTable(db, "DeviceDomain")) readDeviceDomain(db, "DeviceDomain", profiles);
+                if (hasTable(db, "BackgroundDeviceDomain")) readDeviceDomain(db, "BackgroundDeviceDomain", profiles);
+                if (hasTable(db, "DeviceItem")) readDeviceItem(db, profiles);
+                if (hasTable(db, "NearbyDeviceItem")) readNearbyDeviceItem(db, nearbyRows);
+            } catch (Throwable ignored) {
+                // locked / non-sqlite / unreadable — skip
+            } finally {
+                if (db != null) { try { db.close(); } catch (Throwable ignored) {} }
+            }
+        }
+
+        // Join NearbyDeviceItem rows AFTER all DeviceDomain/DeviceItem profiles are loaded
+        // so MAC/upnpUUID joins see the full set of CloudProfiles.
+        DtDeviceMatcher.joinNearbyRows(nearbyRows, profiles, outHintIps);
+        return profiles;
+    }
+
     private static boolean isSidecar(String n) {
         return n.endsWith("-wal") || n.endsWith("-shm") || n.endsWith("-journal") || n.endsWith(".lock");
     }
 
-    /** Scan one database for a row holding cloudDeviceId; return a co-located candidate di (original). */
-    private static String scanDb(File dbFile, String cloudId, String cloudNorm, Map<String, String> normToDi) {
-        SQLiteDatabase db = null;
+    private static boolean hasTable(SQLiteDatabase db, String table) {
+        Cursor c = null;
         try {
-            db = SQLiteDatabase.openDatabase(dbFile.getPath(), null, SQLiteDatabase.OPEN_READONLY);
-            String found = null;
-            Cursor tables = null;
+            c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                    new String[]{ table });
+            return c.moveToFirst();
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static void readDeviceDomain(SQLiteDatabase db, String table,
+                                         Map<String, DtDeviceMatcher.CloudProfile> profiles) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT * FROM \"" + table + "\" LIMIT 500", null);
+            CursorRow row = new CursorRow(c);
+            while (c.moveToNext()) {
+                DtDeviceMatcher.mergeDeviceDomainRow(row, profiles);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static void readDeviceItem(SQLiteDatabase db,
+                                       Map<String, DtDeviceMatcher.CloudProfile> profiles) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT * FROM \"DeviceItem\" LIMIT 500", null);
+            CursorRow row = new CursorRow(c);
+            while (c.moveToNext()) {
+                DtDeviceMatcher.mergeDeviceItemRow(row, profiles);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static void readNearbyDeviceItem(SQLiteDatabase db,
+                                             List<DtDeviceMatcher.NearbyRow> out) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT * FROM \"NearbyDeviceItem\" LIMIT 500", null);
+            CursorRow row = new CursorRow(c);
+            while (c.moveToNext()) {
+                DtDeviceMatcher.NearbyRow nr = DtDeviceMatcher.readNearbyRow(row);
+                if (nr != null) out.add(nr);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    /** Caches column indices once per Cursor so per-row lookups are O(1) and never throw. */
+    private static final class CursorRow implements DtDeviceMatcher.RowAccessor {
+        private final Cursor c;
+        private final Map<String, Integer> cols = new HashMap<>();
+
+        CursorRow(Cursor c) {
+            this.c = c;
+            String[] names = c.getColumnNames();
+            if (names != null) {
+                for (int i = 0; i < names.length; i++) cols.put(names[i], i);
+            }
+        }
+
+        @Override public String getString(String column) {
+            Integer idx = cols.get(column);
+            if (idx == null || idx < 0) return null;
             try {
-                tables = db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null);
-                while (tables.moveToNext()) {
-                    String table = tables.getString(0);
-                    if (table == null || table.startsWith("sqlite_") || table.startsWith("android_")
-                        || table.startsWith("room_")) continue;
-                    String hit = scanTable(db, dbFile.getName(), table, cloudId, cloudNorm, normToDi);
-                    if (hit != null) {
-                        if (found == null) found = hit;
-                        else if (!found.equals(hit)) return null;
-                    }
-                }
-            } finally {
-                if (tables != null) tables.close();
+                String v = c.getString(idx);
+                if (v == null) return null;
+                String t = v.trim();
+                return t.isEmpty() ? null : t;
+            } catch (Throwable t) {
+                return null;
             }
-            return found;
-        } catch (Throwable t) {
-            return null;   // locked / not a db / unreadable — skip
-        } finally {
-            if (db != null) { try { db.close(); } catch (Throwable ignored) {} }
         }
-    }
-
-    /** In one table, find rows where any column holds cloudId (dashed or dashless); return a matched di. */
-    private static String scanTable(SQLiteDatabase db, String dbName, String table,
-                                    String cloudId, String cloudNorm, Map<String, String> normToDi) {
-        String[] cols;
-        Cursor probe = null;
-        try {
-            probe = db.rawQuery("SELECT * FROM \"" + table + "\" LIMIT 0", null);
-            cols = probe.getColumnNames();
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (probe != null) probe.close();
-        }
-        if (cols == null || cols.length < 2) return null;
-
-        // WHERE "c"=cloudId OR "c"=cloudDashless ... per column, so only rows that mention it are read.
-        StringBuilder where = new StringBuilder();
-        String[] args = new String[cols.length * 2];
-        for (int i = 0; i < cols.length; i++) {
-            if (i > 0) where.append(" OR ");
-            where.append('"').append(cols[i]).append("\"=? OR \"").append(cols[i]).append("\"=?");
-            args[i * 2] = cloudId;
-            args[i * 2 + 1] = cloudNorm;
-        }
-
-        Cursor rows = null;
-        try {
-            rows = db.rawQuery("SELECT * FROM \"" + table + "\" WHERE " + where + " LIMIT 50", args);
-            int count = rows.getColumnCount();
-            String found = null;
-            boolean logged = false;
-            while (rows.moveToNext()) {
-                StringBuilder ids = new StringBuilder();
-                for (int i = 0; i < count; i++) {
-                    String v;
-                    try { v = rows.getString(i); } catch (Throwable t) { continue; }
-                    if (v == null) continue;
-                    String nv = normId(v);
-                    if (nv == null || nv.equals(cloudNorm)) continue;
-                    // Diagnostic: collect id-shaped siblings (dashed or dashless) once per table.
-                    if (!logged) { if (ids.length() > 0) ids.append(','); ids.append(v); }
-                    String di = normToDi.get(nv);
-                    if (di != null) {
-                        if (found == null) found = di;
-                        else if (!found.equals(di)) { found = null; break; }
-                    }
-                }
-                if (!logged && (ids.length() > 0 || found != null)) {
-                    DtLog.i("resolveDi: cloudId @ " + dbName + "." + table + " idSiblings=[" + ids + "]"
-                        + (found != null ? " MATCH=" + found : ""));
-                    logged = true;
-                }
-                if (found != null) return found;
-            }
-            return null;
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (rows != null) rows.close();
-        }
-    }
-
-    /**
-     * Normalise an id for comparison: strip a scheme prefix, lowercase, drop dashes. Returns the
-     * 32-hex core when the value is a UUID in dashed or dashless form, else null (ignore non-ids).
-     */
-    private static String normId(String s) {
-        if (s == null) return null;
-        String t = s.trim();
-        int c = t.indexOf(':');            // strip "uuid:" / "ocf:" style prefixes
-        if (c >= 0 && c < 8) t = t.substring(c + 1);
-        StringBuilder sb = new StringBuilder(32);
-        for (int i = 0; i < t.length(); i++) {
-            char ch = t.charAt(i);
-            if (ch == '-') continue;
-            if (Character.digit(ch, 16) < 0) return null;   // not a hex id
-            sb.append(Character.toLowerCase(ch));
-            if (sb.length() > 32) return null;
-        }
-        return sb.length() == 32 ? sb.toString() : null;
     }
 }
