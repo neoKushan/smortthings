@@ -3,7 +3,10 @@ package biz.kushan.ltkey;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Our own private storage (never touches the app's data): recovered OwnerPSK credentials keyed by
@@ -144,6 +147,43 @@ final class DtStore {
                 if (k.startsWith(CRED)) out.add(k.substring(CRED.length()));
             }
         } catch (Throwable t) { DtLog.w("storedDiList", t); }
+        return out;
+    }
+
+    /**
+     * @return harvested creds that are NOT currently mapped to any device, as {di, identity, pskHex}
+     * triples. Backs the fallback "unmatched keys" display so a device we couldn't auto-identify
+     * (e.g. a TV that's asleep / off-LAN when its Edit screen is opened) is still usable: the user
+     * can read the key and pick it by its di. Excludes dis already resolved to a device via a map
+     * entry, so resolved media devices don't show up as unmatched.
+     */
+    static List<String[]> unmatchedCreds(Context c) {
+        List<String[]> out = new ArrayList<>();
+        try {
+            Map<String, ?> all = prefs(c).getAll();
+            Set<String> mappedDis = new HashSet<>();
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                if (!e.getKey().startsWith(MAP)) continue;
+                Object v = e.getValue();
+                if (v instanceof String) {
+                    String s = (String) v;
+                    int bar = s.indexOf('|');
+                    mappedDis.add(bar > 0 ? s.substring(0, bar) : s);
+                }
+            }
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                String k = e.getKey();
+                if (!k.startsWith(CRED)) continue;
+                String di = k.substring(CRED.length());
+                if (mappedDis.contains(di)) continue;
+                Object v = e.getValue();
+                if (!(v instanceof String)) continue;
+                String val = (String) v;
+                int bar = val.indexOf('|');
+                if (bar <= 0) continue;
+                out.add(new String[]{ di, val.substring(0, bar), val.substring(bar + 1) });
+            }
+        } catch (Throwable t) { DtLog.w("unmatchedCreds", t); }
         return out;
     }
 
