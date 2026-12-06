@@ -1,3 +1,15 @@
+## [1.8.0](https://github.com/neoKushan/smortthings/compare/v1.7.2...v1.8.0) (2026-12-06)
+
+### ✨ New Features
+
+* LAN OCF di resolution for TV/soundbar keys, with unmatched-key fallback ([51aede4](https://github.com/neoKushan/smortthings/commit/51aede41a0214fafe024b2c90b98f04babada7dd))
+* resolve TV/soundbar cloud deviceId to OCF di via LAN OCF discovery ([235f4fb](https://github.com/neoKushan/smortthings/commit/235f4fb8fed9a5b6f22138baa10ada299ac0271f))
+* show unmatched harvested keys as a clearly-labelled fallback ([4e6d0ba](https://github.com/neoKushan/smortthings/commit/4e6d0baec323c44ffe2635e956139aa0c4373d1b))
+
+### 🐛 Bug Fixes
+
+* bind Wi-Fi/subnet sweep, fix NearbyDeviceItem join, harden Tier-1 IP & cache ([6426a77](https://github.com/neoKushan/smortthings/commit/6426a777c184ffe039c6481c60f6a9acfead5313))
+
 ## [1.7.2](https://github.com/neoKushan/smortthings/compare/v1.7.1...v1.7.2) (2026-12-06)
 
 ### 🐛 Bug Fixes
