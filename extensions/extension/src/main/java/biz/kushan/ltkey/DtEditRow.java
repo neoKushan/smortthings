@@ -41,12 +41,11 @@ public final class DtEditRow {
                 String[] c = DtStore.getCred(ctx, cloudDeviceId);
                 if (c != null && c[0] != null && c[1] != null && !c[1].isEmpty()) cred = c;
 
-                // Fallback: TVs/soundbars report a cloud deviceId that differs from their OCF di, so
-                // the key is filed under the di, not the cloud id. Resolve the di from the app's own
-                // device mapping and retry. Never borrows another device's key — the di must be one
-                // we hold a key for AND the app itself links it to this exact cloud device.
+                // Fallback: TVs/soundbars report a cloud deviceId that differs from their OCF di.
+                // Check our cached authoritative mapping (populated off the UI thread by DtEntry
+                // via DtDeviceMap). Instant on UI thread; never borrows another device's key.
                 if (cred == null) {
-                    String di = DtDeviceMap.resolveDi(ctx, cloudDeviceId, DtStore.storedDiList(ctx));
+                    String di = DtStore.getMappedDi(ctx, cloudDeviceId);
                     if (di != null) {
                         String[] c2 = DtStore.getCred(ctx, di);
                         if (c2 != null && c2[0] != null && c2[1] != null && !c2[1].isEmpty()) cred = c2;

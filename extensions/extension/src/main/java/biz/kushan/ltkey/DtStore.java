@@ -13,6 +13,7 @@ import java.util.List;
 final class DtStore {
     private static final String PREFS = "dt_ltkey";
     private static final String CRED = "cred_";   // cred_<di> = "<identity>|<pskHex>"
+    private static final String MAP = "map_";     // map_<cloudDeviceId> = "<di>"
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -21,6 +22,26 @@ final class DtStore {
     static void putCred(Context c, String di, String identity, String pskHex) {
         try { prefs(c).edit().putString(CRED + di, identity + "|" + pskHex).apply(); }
         catch (Throwable t) { DtLog.w("putCred", t); }
+    }
+
+    /** Persist an authoritatively resolved {@code cloudDeviceId -> OCF di} mapping. */
+    static void putMappedDi(Context c, String cloudDeviceId, String di) {
+        try {
+            if (cloudDeviceId == null || di == null) return;
+            prefs(c).edit().putString(MAP + cloudDeviceId, di).apply();
+        } catch (Throwable t) { DtLog.w("putMappedDi", t); }
+    }
+
+    /** @return previously resolved OCF {@code di} for {@code cloudDeviceId}, or null. */
+    static String getMappedDi(Context c, String cloudDeviceId) {
+        try { return cloudDeviceId == null ? null : prefs(c).getString(MAP + cloudDeviceId, null); }
+        catch (Throwable t) { DtLog.w("getMappedDi", t); return null; }
+    }
+
+    static void clearMappedDi(Context c, String cloudDeviceId) {
+        try {
+            if (cloudDeviceId != null) prefs(c).edit().remove(MAP + cloudDeviceId).apply();
+        } catch (Throwable t) { DtLog.w("clearMappedDi", t); }
     }
 
     /** @return {identity, pskHex} or null. */

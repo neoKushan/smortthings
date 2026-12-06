@@ -44,6 +44,27 @@ public final class DtEntry {
                 try {
                     Object cm = DtDi.cryptoManager(activity);
                     DtHarvest.run(activity, cm);
+
+                    // If this device has no direct key (e.g. sct:1 TV/soundbar where cloudDeviceId
+                    // != OCF di), resolve the di off the UI thread via local OCF LAN discovery +
+                    // SmartThings DB metadata, and cache the authoritative link for instant display.
+                    if (cloudId != null && DtStore.getCred(activity, cloudId) == null) {
+                        String mapped = DtStore.getMappedDi(activity, cloudId);
+                        if (mapped != null && DtStore.getCred(activity, mapped) == null) {
+                            DtStore.clearMappedDi(activity, cloudId);
+                            mapped = null;
+                        }
+                        if (mapped == null) {
+                            java.util.List<String> dis = DtStore.storedDiList(activity);
+                            if (!dis.isEmpty()) {
+                                String resolved = DtDeviceMap.resolveDi(activity, cloudId, dis);
+                                if (resolved != null) {
+                                    DtStore.putMappedDi(activity, cloudId, resolved);
+                                }
+                            }
+                        }
+                    }
+
                     activity.runOnUiThread(new Runnable() {
                         @Override public void run() { DtEditRow.add(activity, cloudId); }
                     });
