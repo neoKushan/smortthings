@@ -131,6 +131,12 @@ A few things reported by other users:
   re-adding still produces no key.
 - If re-adding **loops on "something went wrong" / registration errors**, add the device to a
   **new Location** — that has unblocked several people.
+- If the device was **already added via the appliance's own screen** (e.g. a Family Hub fridge added
+  through Easy Connection), you can often skip the removal: re-adding from the app detects the
+  existing registration and runs an **account reset** ("Account reset complete") that rewrites the
+  local key — no factory reset needed. *(Confirmed on a Family Hub fridge via a Galaxy Tab A11+.)*
+- A transient **84-004** ("Couldn't connect your phone to the SmartThings service") during
+  registration is usually cleared by **Retry**.
 
 > **Why:** the patch only *reads* a key the app already holds; it cannot create one. Only devices
 > **locally onboarded** (which stores an OCF `credtype:1` OwnerPSK) have a key to show. Devices that
