@@ -105,9 +105,9 @@ public final class DtEditRow {
 
         TextView msg = new TextView(ctx);
         msg.setText(haveOtherKeys
-            ? "No local key for this device. Keys were found for your other devices, so this one "
-                + "is likely a non-OCF device (e.g. a cooktop) that stores no local OCF key \u2014 "
-                + "this patch can't read those. See the project README."
+            ? "No local key matched this device yet. If it's a TV or soundbar, power it on with "
+                + "this phone on the same Wi-Fi, then reopen this screen. Otherwise it may be a "
+                + "non-OCF device (e.g. a cooktop) that stores no local OCF key."
             : "No local key for this device yet.");
         msg.setTextSize(12);
         msg.setTextColor(0xFF9E9E9E);

@@ -8,8 +8,10 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Resolves the OCF {@code di} of the device shown on the Edit screen from its SmartThings cloud
@@ -20,15 +22,15 @@ import java.util.Map;
  * devices — post-onboarding control goes via cloud REST / VD using the cloud {@code deviceId}.
  * Instead, this bridges the two authoritatively via the device itself on the local Wi-Fi LAN:
  * <ol>
- *   <li>Read the SmartThings device metadata ({@code DeviceDomain}, {@code DeviceItem},
- *       {@code NearbyDeviceItem}) for {@code cloudDeviceId} and sibling devices (for fleet
- *       uniqueness) from the app's own read-only SQLite databases.</li>
- *   <li>Send a plain UDP CoAP multicast {@code GET /oic/d} (plus unicast to {@code NearbyDeviceItem}
- *       IP if known), strictly filtering responders to {@code di}s we hold a harvested OwnerPSK
- *       for, then enrich each matched responder with {@code GET /oic/p} and (for TVs) Samsung's
- *       local {@code :8001/api/v2/} endpoint.</li>
- *   <li>Match via {@link DtDeviceMatcher} (Tier 1 unique ID/MAC/IP, or Tier 2 multi-attribute
- *       hardware/name match with a two-sided uniqueness guard). Never borrows another device's key.</li>
+ *   <li>Read SmartThings device metadata ({@code datalayer.DeviceDomain},
+ *       {@code mediaoutput.DeviceDomain}, {@code BackgroundDeviceDomain}, {@code DeviceItem}, and
+ *       {@code NearbyDeviceItem}) read-only across {@code databases/}.</li>
+ *   <li>Bind a CoAP UDP socket to the active Wi-Fi {@link android.net.Network}, acquire a
+ *       {@link android.net.wifi.WifiManager.MulticastLock}, and probe the LAN via multicast
+ *       {@code GET /oic/d}, unicast hint IPs, and a directed local-/24 subnet-sweep fallback,
+ *       strictly filtering responders to {@code di}s we hold a harvested OwnerPSK for.</li>
+ *   <li>Match via {@link DtDeviceMatcher} (Tier 1 unique UUID/MAC/corroborated-IP, or Tier 2
+ *       multi-attribute hardware/name match with a two-sided uniqueness guard).</li>
  * </ol>
  *
  * <p>Must ONLY be called from a background thread (performs UDP/TCP LAN I/O). All reads are
@@ -55,21 +57,35 @@ final class DtDeviceMap {
             }
             if (normToOriginalDi.isEmpty()) return null;
 
-            // 1. Assemble CloudProfiles for all devices in SmartThings's SQLite DBs.
-            Map<String, DtDeviceMatcher.CloudProfile> profiles = readCloudProfiles(ctx);
+            // 1. Assemble CloudProfiles + best-effort NearbyDeviceItem hint IPs from SQLite DBs.
+            Set<String> hintIps = new LinkedHashSet<>();
+            Map<String, DtDeviceMatcher.CloudProfile> profiles = readCloudProfiles(ctx, hintIps);
             DtDeviceMatcher.CloudProfile target = findProfile(profiles, cloudDeviceId);
             if (target == null) {
                 DtLog.i("resolveDi: no CloudProfile in DBs for " + cloudDeviceId);
                 return null;
             }
+            if (target.deviceIp != null) hintIps.add(target.deviceIp);
 
-            // 2. Probe the local LAN via CoAP /oic/d + /oic/p (+ :8001/api/v2/ for TVs),
-            // strictly filtered to candidate dis we hold a harvested OwnerPSK for.
-            List<DtCoap.OcfDeviceInfo> lanCandidates =
-                    DtCoap.probeLan(normToOriginalDi.keySet(), target.deviceIp);
+            // 2. Bind to active Wi-Fi Network, acquire MulticastLock, and probe LAN.
+            DtWifiNet wifi = DtWifiNet.detect(ctx);
+            wifi.acquireMulticastLock(ctx);
+            List<DtCoap.OcfDeviceInfo> lanCandidates;
+            try {
+                lanCandidates = DtCoap.probeLan(
+                        normToOriginalDi.keySet(),
+                        hintIps,
+                        wifi.localIpv4,
+                        wifi.prefixLength,
+                        wifi.socketBinder());
+            } finally {
+                wifi.releaseMulticastLock();
+            }
+
             if (lanCandidates.isEmpty()) {
                 DtLog.i("resolveDi: 0 LAN OCF responders matched stored dis=" + candidateDis.size()
-                        + " (deviceType=" + target.ocfDeviceType + ", model=" + target.modelNumber + ")");
+                        + " (wifiIp=" + wifi.localIpv4 + ", hints=" + hintIps.size()
+                        + ", deviceType=" + target.ocfDeviceType + ", model=" + target.modelNumber + ")");
                 return null;
             }
 
@@ -107,11 +123,14 @@ final class DtDeviceMap {
 
     /**
      * Scan SmartThings's {@code databases/} directory read-only and merge rows from
-     * {@code DeviceDomain}, {@code DeviceItem}, and {@code NearbyDeviceItem} into
-     * {@link DtDeviceMatcher.CloudProfile}s keyed by {@code cloudDeviceId}.
+     * {@code DeviceDomain} (both datalayer & mediaoutput), {@code BackgroundDeviceDomain},
+     * {@code DeviceItem}, and {@code NearbyDeviceItem} into {@link DtDeviceMatcher.CloudProfile}s.
      */
-    private static Map<String, DtDeviceMatcher.CloudProfile> readCloudProfiles(Context ctx) {
+    private static Map<String, DtDeviceMatcher.CloudProfile> readCloudProfiles(
+            Context ctx, Set<String> outHintIps) {
         Map<String, DtDeviceMatcher.CloudProfile> profiles = new LinkedHashMap<>();
+        List<DtDeviceMatcher.NearbyRow> nearbyRows = new ArrayList<>();
+
         File dbDir = ctx.getDatabasePath("x").getParentFile();
         if (dbDir == null || !dbDir.isDirectory()) return profiles;
         File[] files = dbDir.listFiles();
@@ -122,15 +141,20 @@ final class DtDeviceMap {
             SQLiteDatabase db = null;
             try {
                 db = SQLiteDatabase.openDatabase(f.getPath(), null, SQLiteDatabase.OPEN_READONLY);
-                if (hasTable(db, "DeviceDomain")) readDeviceDomain(db, profiles);
+                if (hasTable(db, "DeviceDomain")) readDeviceDomain(db, "DeviceDomain", profiles);
+                if (hasTable(db, "BackgroundDeviceDomain")) readDeviceDomain(db, "BackgroundDeviceDomain", profiles);
                 if (hasTable(db, "DeviceItem")) readDeviceItem(db, profiles);
-                if (hasTable(db, "NearbyDeviceItem")) readNearbyDeviceItem(db, profiles);
+                if (hasTable(db, "NearbyDeviceItem")) readNearbyDeviceItem(db, nearbyRows);
             } catch (Throwable ignored) {
                 // locked / non-sqlite / unreadable — skip
             } finally {
                 if (db != null) { try { db.close(); } catch (Throwable ignored) {} }
             }
         }
+
+        // Join NearbyDeviceItem rows AFTER all DeviceDomain/DeviceItem profiles are loaded
+        // so MAC/upnpUUID joins see the full set of CloudProfiles.
+        DtDeviceMatcher.joinNearbyRows(nearbyRows, profiles, outHintIps);
         return profiles;
     }
 
@@ -151,41 +175,14 @@ final class DtDeviceMap {
         }
     }
 
-    private static DtDeviceMatcher.CloudProfile getOrCreate(
-            Map<String, DtDeviceMatcher.CloudProfile> map, String id) {
-        if (id == null || id.isEmpty()) return null;
-        DtDeviceMatcher.CloudProfile p = map.get(id);
-        if (p == null) {
-            p = new DtDeviceMatcher.CloudProfile(id);
-            map.put(id, p);
-        }
-        return p;
-    }
-
-    private static void readDeviceDomain(SQLiteDatabase db,
+    private static void readDeviceDomain(SQLiteDatabase db, String table,
                                          Map<String, DtDeviceMatcher.CloudProfile> profiles) {
         Cursor c = null;
         try {
-            c = db.rawQuery("SELECT * FROM \"DeviceDomain\" LIMIT 500", null);
-            int iId = c.getColumnIndex("deviceId");
-            if (iId < 0) return;
-            int iName = c.getColumnIndex("name");
-            int iLabel = c.getColumnIndex("label");
-            int iModel = c.getColumnIndex("deviceModel");
-            int iOcfType = c.getColumnIndex("ocfDeviceType");
-            int iInteg = c.getColumnIndex("integration");
-
+            c = db.rawQuery("SELECT * FROM \"" + table + "\" LIMIT 500", null);
+            CursorRow row = new CursorRow(c);
             while (c.moveToNext()) {
-                String id = safeStr(c, iId);
-                DtDeviceMatcher.CloudProfile p = getOrCreate(profiles, id);
-                if (p == null) continue;
-                p.addName(safeStr(c, iName));
-                p.addName(safeStr(c, iLabel));
-                String model = safeStr(c, iModel);
-                if (model != null && p.modelNumber == null) p.modelNumber = model;
-                String ocfType = safeStr(c, iOcfType);
-                if (ocfType != null && p.ocfDeviceType == null) p.ocfDeviceType = ocfType;
-                DtDeviceMatcher.extractIntegrationFields(safeStr(c, iInteg), p);
+                DtDeviceMatcher.mergeDeviceDomainRow(row, profiles);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -198,35 +195,9 @@ final class DtDeviceMap {
         Cursor c = null;
         try {
             c = db.rawQuery("SELECT * FROM \"DeviceItem\" LIMIT 500", null);
-            int iId = c.getColumnIndex("cloudDeviceId");
-            if (iId < 0) iId = c.getColumnIndex("id");
-            if (iId < 0) return;
-            int iName = c.getColumnIndex("name");
-            int iDisp = c.getColumnIndex("displayName");
-            int iVis = c.getColumnIndex("visibleName");
-            int iType = c.getColumnIndex("deviceType");
-            int iModel = c.getColumnIndex("modelCode");
-            int iFw = c.getColumnIndex("firmwareVersion");
-            int iVid = c.getColumnIndex("vendorId");
-            int iWifiMac = c.getColumnIndex("wifiMac");
-
+            CursorRow row = new CursorRow(c);
             while (c.moveToNext()) {
-                String id = safeStr(c, iId);
-                DtDeviceMatcher.CloudProfile p = getOrCreate(profiles, id);
-                if (p == null) continue;
-                p.addName(safeStr(c, iName));
-                p.addName(safeStr(c, iDisp));
-                p.addName(safeStr(c, iVis));
-                String type = safeStr(c, iType);
-                if (type != null && p.ocfDeviceType == null) p.ocfDeviceType = type;
-                String model = safeStr(c, iModel);
-                if (model != null && p.modelNumber == null) p.modelNumber = model;
-                String fw = safeStr(c, iFw);
-                if (fw != null && p.firmwareVersion == null) p.firmwareVersion = fw;
-                String vid = safeStr(c, iVid);
-                if (vid != null && p.vendorId == null) p.vendorId = vid;
-                String mac = safeStr(c, iWifiMac);
-                if (mac != null && p.wifiMac == null) p.wifiMac = mac;
+                DtDeviceMatcher.mergeDeviceItemRow(row, profiles);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -235,31 +206,14 @@ final class DtDeviceMap {
     }
 
     private static void readNearbyDeviceItem(SQLiteDatabase db,
-                                             Map<String, DtDeviceMatcher.CloudProfile> profiles) {
+                                             List<DtDeviceMatcher.NearbyRow> out) {
         Cursor c = null;
         try {
             c = db.rawQuery("SELECT * FROM \"NearbyDeviceItem\" LIMIT 500", null);
-            int iCloudId = c.getColumnIndex("cloudDeviceId");
-            if (iCloudId < 0) return;
-            int iIp = c.getColumnIndex("deviceIP");
-            int iWifiMac = c.getColumnIndex("wifiMac");
-            int iEthMac = c.getColumnIndex("ethMac");
-            int iUpnp = c.getColumnIndex("upnpUUID");
-            int iName = c.getColumnIndex("name");
-
+            CursorRow row = new CursorRow(c);
             while (c.moveToNext()) {
-                String id = safeStr(c, iCloudId);
-                DtDeviceMatcher.CloudProfile p = getOrCreate(profiles, id);
-                if (p == null) continue;
-                p.addName(safeStr(c, iName));
-                String ip = safeStr(c, iIp);
-                if (ip != null && p.deviceIp == null) p.deviceIp = ip;
-                String wm = safeStr(c, iWifiMac);
-                if (wm != null && p.wifiMac == null) p.wifiMac = wm;
-                String em = safeStr(c, iEthMac);
-                if (em != null && p.ethMac == null) p.ethMac = em;
-                String upnp = safeStr(c, iUpnp);
-                if (upnp != null && p.upnpUuid == null) p.upnpUuid = upnp;
+                DtDeviceMatcher.NearbyRow nr = DtDeviceMatcher.readNearbyRow(row);
+                if (nr != null) out.add(nr);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -267,15 +221,30 @@ final class DtDeviceMap {
         }
     }
 
-    private static String safeStr(Cursor c, int col) {
-        if (col < 0) return null;
-        try {
-            String v = c.getString(col);
-            if (v == null) return null;
-            String t = v.trim();
-            return t.isEmpty() ? null : t;
-        } catch (Throwable t) {
-            return null;
+    /** Caches column indices once per Cursor so per-row lookups are O(1) and never throw. */
+    private static final class CursorRow implements DtDeviceMatcher.RowAccessor {
+        private final Cursor c;
+        private final Map<String, Integer> cols = new HashMap<>();
+
+        CursorRow(Cursor c) {
+            this.c = c;
+            String[] names = c.getColumnNames();
+            if (names != null) {
+                for (int i = 0; i < names.length; i++) cols.put(names[i], i);
+            }
+        }
+
+        @Override public String getString(String column) {
+            Integer idx = cols.get(column);
+            if (idx == null || idx < 0) return null;
+            try {
+                String v = c.getString(idx);
+                if (v == null) return null;
+                String t = v.trim();
+                return t.isEmpty() ? null : t;
+            } catch (Throwable t) {
+                return null;
+            }
         }
     }
 }

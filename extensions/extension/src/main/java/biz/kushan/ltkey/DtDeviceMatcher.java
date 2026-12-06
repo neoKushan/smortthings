@@ -3,19 +3,21 @@ package biz.kushan.ltkey;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Authoritative, collision-safe matcher linking a SmartThings cloud device ({@link CloudProfile},
- * read from SmartThings's own SQLite tables) to a LAN-discovered OCF responder
- * ({@link DtCoap.OcfDeviceInfo}, pre-filtered to {@code di}s we hold a harvested OwnerPSK for).
+ * Authoritative, collision-safe matcher and Android-free table-row merger linking a SmartThings
+ * cloud device ({@link CloudProfile}, read from SmartThings's own SQLite tables) to a
+ * LAN-discovered OCF responder ({@link DtCoap.OcfDeviceInfo}, pre-filtered to {@code di}s we hold
+ * a harvested OwnerPSK for).
  *
  * <p>Matching tiers (strictly fail-closed — NEVER guesses or borrows another device's key):
  * <ol>
  *   <li><b>Tier 1 (Per-device unique ID):</b> exact match on Samsung TV {@code :8001/api/v2/}
- *       {@code id}/{@code duid} (against {@code cloudDeviceId} or {@code upnpUuid}), Wi-Fi/Eth MAC
- *       address, or LAN IP from {@code NearbyDeviceItem}, with no device-type contradiction.</li>
+ *       {@code id}/{@code duid} (against {@code cloudDeviceId} or {@code upnpUuid}), MAC address
+ *       match, OR {@code NearbyDeviceItem.deviceIP} <i>corroborated</i> by model/firmware/name
+ *       match (never IP alone, since DHCP leases are ephemeral), with no device-type contradiction.</li>
  *   <li><b>Tier 2 (Multi-attribute OCF hardware/name match + Two-Sided Uniqueness Guard):</b>
  *       requires zero contradictions on {@code ocfDeviceType}/{@code modelNumber}/{@code vendorId},
  *       at least one strong positive match ({@code modelNumber}, {@code firmwareVersion},
@@ -25,11 +27,35 @@ import java.util.Set;
  *       where one is powered off).</li>
  * </ol>
  *
- * <p>Android-free so every tier and guard path unit-tests directly on a plain JDK.
+ * <p>Android-free so every DB-reader column mapping, join rule, tier, and guard path unit-tests
+ * directly on a plain JDK.
  */
 final class DtDeviceMatcher {
 
+    // Verified against base-1.8.54.23.apk Room CREATE TABLE schemas:
+    // - datalayer DeviceDomain: deviceId, name, label, deviceModel, ocfDeviceType, integration
+    // - mediaoutput DeviceDomain: deviceId, deviceName, macAddress, udn
+    // - domainlayer DeviceItem: id, name, displayName, deviceType, vendorId, modelCode, firmwareVersion
+    // - domainlayer NearbyDeviceItem: id ("NearbyDevice_<idx>"), name, deviceType, upnpUUID,
+    //     wifiMac, ethMac, mainMacAddress, btMac, bleMac, deviceIP
+    static final String[] DEVICE_DOMAIN_COLS = {
+        "deviceId", "name", "label", "deviceName", "deviceModel",
+        "ocfDeviceType", "integration", "macAddress", "udn"
+    };
+    static final String[] DEVICE_ITEM_COLS = {
+        "id", "name", "displayName", "deviceType", "vendorId", "modelCode", "firmwareVersion"
+    };
+    static final String[] NEARBY_ITEM_COLS = {
+        "id", "name", "deviceType", "upnpUUID", "wifiMac", "ethMac",
+        "mainMacAddress", "btMac", "bleMac", "deviceIP"
+    };
+
     private DtDeviceMatcher() {}
+
+    /** Minimal cursor abstraction so DB-reader logic unit-tests on plain JDK without Android SQLite. */
+    interface RowAccessor {
+        String getString(String column);
+    }
 
     /** Metadata for one SmartThings cloud device, assembled from DeviceDomain/DeviceItem/NearbyDeviceItem. */
     static final class CloudProfile {
@@ -39,9 +65,8 @@ final class DtDeviceMatcher {
         String firmwareVersion;
         String vendorId;
         final Set<String> names = new LinkedHashSet<>();
+        final Set<String> macs = new LinkedHashSet<>();   // normalised 12-hex MACs
         String deviceIp;
-        String wifiMac;
-        String ethMac;
         String upnpUuid;
 
         CloudProfile(String cloudDeviceId) {
@@ -52,6 +77,34 @@ final class DtDeviceMatcher {
             if (n == null) return;
             String t = n.trim();
             if (!t.isEmpty()) names.add(t);
+        }
+
+        void addMac(String m) {
+            String nm = normMac(m);
+            if (nm != null && !"000000000000".equals(nm)) macs.add(nm);
+        }
+    }
+
+    /** One row read from {@code NearbyDeviceItem} before joining to {@link CloudProfile}. */
+    static final class NearbyRow {
+        final String id;               // "NearbyDevice_<dbIndex>" on 1.8.54.23 (NOT cloudDeviceId)
+        final String cloudDeviceId;    // present on some older schemas, null on 1.8.54.23
+        final String name;
+        final String upnpUuid;
+        final String deviceIp;
+        final Set<String> macs = new LinkedHashSet<>();
+
+        NearbyRow(String id, String cloudDeviceId, String name, String upnpUuid, String deviceIp) {
+            this.id = id;
+            this.cloudDeviceId = cloudDeviceId;
+            this.name = name;
+            this.upnpUuid = upnpUuid;
+            this.deviceIp = deviceIp;
+        }
+
+        void addMac(String m) {
+            String nm = normMac(m);
+            if (nm != null && !"000000000000".equals(nm)) macs.add(nm);
         }
     }
 
@@ -64,6 +117,156 @@ final class DtDeviceMatcher {
             this.di = di;
             this.reason = reason;
         }
+    }
+
+    // ---- Android-free DB row mergers (shared by DtDeviceMap and DtSelfTest) ----
+
+    private static CloudProfile getOrCreate(Map<String, CloudProfile> profiles, String id) {
+        String t = nonEmpty(id);
+        if (t == null) return null;
+        CloudProfile p = profiles.get(t);
+        if (p == null) {
+            p = new CloudProfile(t);
+            profiles.put(t, p);
+        }
+        return p;
+    }
+
+    /**
+     * Merge one row from either {@code datalayer.DeviceDomain} or {@code mediaoutput.DeviceDomain}
+     * (both are keyed by {@code deviceId}).
+     */
+    static void mergeDeviceDomainRow(RowAccessor row, Map<String, CloudProfile> profiles) {
+        CloudProfile p = getOrCreate(profiles, row.getString("deviceId"));
+        if (p == null) return;
+        p.addName(row.getString("name"));
+        p.addName(row.getString("label"));
+        p.addName(row.getString("deviceName"));     // mediaoutput.DeviceDomain
+        String model = nonEmpty(row.getString("deviceModel"));
+        if (model != null && p.modelNumber == null) p.modelNumber = model;
+        String ocfType = nonEmpty(row.getString("ocfDeviceType"));
+        if (ocfType != null && p.ocfDeviceType == null) p.ocfDeviceType = ocfType;
+        extractIntegrationFields(row.getString("integration"), p);
+        extractIntegrationFields(row.getString("integrationStr"), p); // BackgroundDeviceDomain
+        p.addMac(row.getString("macAddress"));      // mediaoutput.DeviceDomain
+        String udn = nonEmpty(row.getString("udn")); // mediaoutput.DeviceDomain
+        if (udn != null && p.upnpUuid == null && normUuid(udn) != null) p.upnpUuid = udn;
+    }
+
+    /** Merge one row from {@code domainlayer.DeviceItem} (keyed by {@code id}, fallback {@code cloudDeviceId}). */
+    static void mergeDeviceItemRow(RowAccessor row, Map<String, CloudProfile> profiles) {
+        String id = nonEmpty(row.getString("id"));
+        if (id == null) id = nonEmpty(row.getString("cloudDeviceId"));
+        CloudProfile p = getOrCreate(profiles, id);
+        if (p == null) return;
+        p.addName(row.getString("name"));
+        p.addName(row.getString("displayName"));
+        p.addName(row.getString("visibleName"));    // older builds
+        String type = nonEmpty(row.getString("deviceType"));
+        if (type != null && p.ocfDeviceType == null) p.ocfDeviceType = type;
+        String model = nonEmpty(row.getString("modelCode"));
+        if (model != null && p.modelNumber == null) p.modelNumber = model;
+        String fw = nonEmpty(row.getString("firmwareVersion"));
+        if (fw != null && p.firmwareVersion == null) p.firmwareVersion = fw;
+        String vid = nonEmpty(row.getString("vendorId"));
+        if (vid != null && p.vendorId == null) p.vendorId = vid;
+        p.addMac(row.getString("wifiMac"));         // older builds
+    }
+
+    /** Read one row from {@code NearbyDeviceItem}. */
+    static NearbyRow readNearbyRow(RowAccessor row) {
+        String id = nonEmpty(row.getString("id"));
+        String cloudId = nonEmpty(row.getString("cloudDeviceId")); // null on 1.8.54.23
+        String name = nonEmpty(row.getString("name"));
+        String upnp = nonEmpty(row.getString("upnpUUID"));
+        String ip = nonEmpty(row.getString("deviceIP"));
+        if (id == null && cloudId == null && upnp == null && ip == null) return null;
+        NearbyRow nr = new NearbyRow(id, cloudId, name, upnp, ip);
+        nr.addMac(row.getString("wifiMac"));
+        nr.addMac(row.getString("ethMac"));
+        nr.addMac(row.getString("mainMacAddress"));
+        nr.addMac(row.getString("btMac"));
+        nr.addMac(row.getString("bleMac"));
+        return nr;
+    }
+
+    /**
+     * Join {@code NearbyDeviceItem} rows to {@link CloudProfile}s ONLY by an authoritative unique
+     * key:
+     * <ol>
+     *   <li>Direct {@code cloudDeviceId} column (older builds where it exists).</li>
+     *   <li>Exact {@code upnpUUID} match against a single unique {@code CloudProfile.upnpUuid}.</li>
+     *   <li>Exact MAC match against a single unique {@code CloudProfile.macs}.</li>
+     * </ol>
+     * Never joins by {@code NearbyDeviceItem.id} (which is {@code NearbyDevice_<dbIndex>} on
+     * 1.8.54.23) and never joins by name. Also collects all valid {@code deviceIP}s into
+     * {@code outHintIps} purely as best-effort unicast CoAP probe targets.
+     */
+    static void joinNearbyRows(List<NearbyRow> nearbyRows,
+                               Map<String, CloudProfile> profiles,
+                               Set<String> outHintIps) {
+        if (nearbyRows == null || nearbyRows.isEmpty()) return;
+        for (NearbyRow nr : nearbyRows) {
+            if (nr == null) continue;
+            if (nr.deviceIp != null && outHintIps != null) {
+                outHintIps.add(nr.deviceIp);
+            }
+
+            CloudProfile matched = null;
+            // 1. Direct cloudDeviceId (if present on this build)
+            if (nr.cloudDeviceId != null) {
+                matched = findProfileById(profiles, nr.cloudDeviceId);
+            }
+            // 2. Exact unique upnpUUID match
+            if (matched == null && nr.upnpUuid != null) {
+                String nUpnp = normUuid(nr.upnpUuid);
+                if (nUpnp != null) {
+                    CloudProfile unique = null;
+                    int count = 0;
+                    for (CloudProfile p : profiles.values()) {
+                        if (nUpnp.equals(normUuid(p.upnpUuid))) { unique = p; count++; }
+                    }
+                    if (count == 1) matched = unique;
+                }
+            }
+            // 3. Exact unique MAC match
+            if (matched == null && !nr.macs.isEmpty()) {
+                CloudProfile unique = null;
+                int count = 0;
+                for (CloudProfile p : profiles.values()) {
+                    if (sharesAny(p.macs, nr.macs)) { unique = p; count++; }
+                }
+                if (count == 1) matched = unique;
+            }
+
+            if (matched != null) {
+                if (nr.name != null) matched.addName(nr.name);
+                if (nr.deviceIp != null && matched.deviceIp == null) matched.deviceIp = nr.deviceIp;
+                if (nr.upnpUuid != null && matched.upnpUuid == null && normUuid(nr.upnpUuid) != null) {
+                    matched.upnpUuid = nr.upnpUuid;
+                }
+                matched.macs.addAll(nr.macs);
+            }
+        }
+    }
+
+    private static CloudProfile findProfileById(Map<String, CloudProfile> profiles, String cloudId) {
+        CloudProfile direct = profiles.get(cloudId);
+        if (direct != null) return direct;
+        String norm = normUuid(cloudId);
+        if (norm == null) return null;
+        for (CloudProfile p : profiles.values()) {
+            if (norm.equals(normUuid(p.cloudDeviceId))) return p;
+        }
+        return null;
+    }
+
+    private static boolean sharesAny(Set<String> a, Set<String> b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        for (String x : a) {
+            if (b.contains(x)) return true;
+        }
+        return false;
     }
 
     /**
@@ -102,7 +305,7 @@ final class DtDeviceMatcher {
             return new MatchResult(null, "no-candidates");
         }
 
-        // --- Tier 1: Per-device unique identifier (UUID / MAC / IP) ---
+        // --- Tier 1: Per-device unique identifier (UUID / MAC / corroborated IP) ---
         List<DtCoap.OcfDeviceInfo> tier1 = new ArrayList<>();
         String tier1Via = null;
         for (DtCoap.OcfDeviceInfo ocf : lanCandidates) {
@@ -170,17 +373,26 @@ final class DtDeviceMatcher {
         if (cNorm != null && (cNorm.equals(tvId) || cNorm.equals(tvDuid))) return "tvRest-cloudId";
         if (uNorm != null && (uNorm.equals(tvId) || uNorm.equals(tvDuid))) return "tvRest-upnpUuid";
 
-        // 1b. MAC address match (Samsung TV :8001/api/v2/ wifiMac vs NearbyDeviceItem wifiMac/ethMac).
+        // 1b. MAC address match (Samsung TV :8001/api/v2/ wifiMac vs mediaoutput/NearbyDeviceItem MACs).
         String oMac = normMac(o.tvRestWifiMac);
-        if (oMac != null) {
-            if (oMac.equals(normMac(c.wifiMac))) return "tvRest-wifiMac";
-            if (oMac.equals(normMac(c.ethMac))) return "tvRest-ethMac";
-        }
+        if (oMac != null && c.macs.contains(oMac)) return "tvRest-mac";
 
-        // 1c. Exact LAN IP match from NearbyDeviceItem.
+        // 1c. Ephemeral IP from NearbyDeviceItem is NEVER accepted alone (DHCP reassignment risk);
+        // require corroboration by model, firmware, or name with zero attribute contradictions.
         if (nonEmpty(c.deviceIp) != null && nonEmpty(o.ip) != null
                 && c.deviceIp.trim().equals(o.ip.trim())) {
-            return "nearby-ip";
+            String ocfModel = nonEmpty(o.modelNumber) != null ? o.modelNumber : nonEmpty(o.tvRestModelName);
+            boolean modelKnownBoth = nonEmpty(c.modelNumber) != null && ocfModel != null;
+            boolean modelMatches = modelKnownBoth && modelsMatch(c.modelNumber, ocfModel);
+            if (modelKnownBoth && !modelMatches) return null;
+
+            boolean vidKnownBoth = nonEmpty(c.vendorId) != null && nonEmpty(o.vendorId) != null;
+            if (vidKnownBoth && !c.vendorId.trim().equalsIgnoreCase(o.vendorId.trim())) return null;
+
+            boolean fwMatches = nonEmpty(c.firmwareVersion) != null && nonEmpty(o.firmwareVersion) != null
+                    && c.firmwareVersion.trim().equalsIgnoreCase(o.firmwareVersion.trim());
+            boolean nameMatches = namesMatch(c.names, o.name) || namesMatch(c.names, o.tvRestName);
+            if (modelMatches || fwMatches || nameMatches) return "nearby-ip+corroborated";
         }
         return null;
     }

@@ -13,7 +13,8 @@ import java.util.List;
 final class DtStore {
     private static final String PREFS = "dt_ltkey";
     private static final String CRED = "cred_";   // cred_<di> = "<identity>|<pskHex>"
-    private static final String MAP = "map_";     // map_<cloudDeviceId> = "<di>"
+    private static final String MAP = "map_";     // map_<cloudDeviceId> = "<di>|<tsMs>|<diSetFp>"
+    static final long MAP_TTL_MS = 7L * 24 * 60 * 60 * 1000;
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -24,18 +25,66 @@ final class DtStore {
         catch (Throwable t) { DtLog.w("putCred", t); }
     }
 
-    /** Persist an authoritatively resolved {@code cloudDeviceId -> OCF di} mapping. */
-    static void putMappedDi(Context c, String cloudDeviceId, String di) {
+    /**
+     * Persist an authoritatively resolved {@code cloudDeviceId -> OCF di} mapping alongside a
+     * timestamp and fingerprint of the harvested {@code di} set, so re-onboarding a factory-reset
+     * device triggers re-validation instead of serving a stale key indefinitely.
+     */
+    static void putMappedDi(Context c, String cloudDeviceId, String di, String diSetFp) {
         try {
             if (cloudDeviceId == null || di == null) return;
-            prefs(c).edit().putString(MAP + cloudDeviceId, di).apply();
+            String val = di + "|" + System.currentTimeMillis() + "|" + (diSetFp == null ? "" : diSetFp);
+            prefs(c).edit().putString(MAP + cloudDeviceId, val).apply();
         } catch (Throwable t) { DtLog.w("putMappedDi", t); }
     }
 
     /** @return previously resolved OCF {@code di} for {@code cloudDeviceId}, or null. */
     static String getMappedDi(Context c, String cloudDeviceId) {
-        try { return cloudDeviceId == null ? null : prefs(c).getString(MAP + cloudDeviceId, null); }
-        catch (Throwable t) { DtLog.w("getMappedDi", t); return null; }
+        try {
+            if (cloudDeviceId == null) return null;
+            String v = prefs(c).getString(MAP + cloudDeviceId, null);
+            if (v == null || v.isEmpty()) return null;
+            int sep = v.indexOf('|');
+            return sep > 0 ? v.substring(0, sep) : v;
+        } catch (Throwable t) { DtLog.w("getMappedDi", t); return null; }
+    }
+
+    /**
+     * @return true if {@code cloudDeviceId} has a cached mapping whose target {@code di} still has
+     * a stored cred, is within {@link #MAP_TTL_MS}, and was recorded against the same harvested
+     * {@code di} set fingerprint.
+     */
+    static boolean isMappingFresh(Context c, String cloudDeviceId, String currentDiSetFp) {
+        try {
+            if (cloudDeviceId == null) return false;
+            String v = prefs(c).getString(MAP + cloudDeviceId, null);
+            if (v == null || v.isEmpty()) return false;
+            int p1 = v.indexOf('|');
+            if (p1 <= 0) return false;                       // legacy untimed entry → revalidate
+            int p2 = v.indexOf('|', p1 + 1);
+            if (p2 <= p1 + 1) return false;
+            String di = v.substring(0, p1);
+            if (getCred(c, di) == null) return false;
+            long ts = Long.parseLong(v.substring(p1 + 1, p2));
+            if (System.currentTimeMillis() - ts > MAP_TTL_MS) return false;
+            String savedFp = v.substring(p2 + 1);
+            return currentDiSetFp != null && currentDiSetFp.equals(savedFp);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Stable sorted fingerprint of the currently harvested {@code di} set (no secrets). */
+    static String diSetFingerprint(List<String> dis) {
+        if (dis == null || dis.isEmpty()) return "";
+        List<String> sorted = new ArrayList<>(dis);
+        java.util.Collections.sort(sorted);
+        StringBuilder sb = new StringBuilder();
+        for (String d : sorted) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(d);
+        }
+        return sb.toString();
     }
 
     static void clearMappedDi(Context c, String cloudDeviceId) {

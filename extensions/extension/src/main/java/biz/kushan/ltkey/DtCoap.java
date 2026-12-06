@@ -11,6 +11,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,8 +23,9 @@ import java.util.Set;
  * Minimal, dependency-free RFC 7252 CoAP UDP client for local OCF discovery ({@code /oic/d} and
  * {@code /oic/p}) plus an optional Samsung TV local REST probe ({@code :8001/api/v2/}).
  *
- * <p>Android-free so packet encoding/decoding and payload parsing unit-test directly on a plain JDK
- * and behave identically in-process on-device. Never throws into callers on network errors.
+ * <p>Android-free so packet encoding/decoding, subnet enumeration, and payload parsing unit-test
+ * directly on a plain JDK and behave identically in-process on-device. Android-specific Wi-Fi
+ * {@code Network.bindSocket} is injected via {@link SocketBinder}. Never throws into callers.
  */
 final class DtCoap {
 
@@ -37,11 +39,19 @@ final class DtCoap {
     private static final int CODE_CONTENT = (2 << 5) | 5;  // 2.05 Content
     private static final int OPT_URI_PATH = 11;
 
-    private static final int MULTICAST_LISTEN_MS = 1500;
+    private static final int MULTICAST_LISTEN_MS = 1200;
+    private static final int SWEEP_DRAIN_MS = 800;
+    private static final int SWEEP_BATCH_SIZE = 32;
     private static final int UNICAST_TIMEOUT_MS = 600;
     private static final int TV_REST_TIMEOUT_MS = 450;
 
     private DtCoap() {}
+
+    /** Optional hook to bind sockets to the active Wi-Fi Network on Android. */
+    interface SocketBinder {
+        void bind(DatagramSocket sock);
+        void bind(Socket sock);
+    }
 
     /** Decoded identity metadata from one OCF device responding on the LAN. */
     static final class OcfDeviceInfo {
@@ -83,11 +93,23 @@ final class DtCoap {
     }
 
     /**
-     * Discover OCF devices on the LAN whose normalised {@code di} is in {@code candidateNormDis},
-     * then enrich each matched responder with {@code /oic/p} and (for TVs) {@code :8001/api/v2/}.
+     * Discover OCF devices on the LAN whose normalised {@code di} is in {@code candidateNormDis}:
+     * <ol>
+     *   <li>CoAP NON multicast {@code GET /oic/d} to {@code 224.0.1.187:5683} + unicast to any
+     *       {@code hintIps}.</li>
+     *   <li>If any candidate {@code di} has not yet responded and {@code localIpv4} is known,
+     *       directed unicast subnet sweep across the local /24 (or narrower prefix) so discovery
+     *       still succeeds when multicast is blocked/dropped on the Wi-Fi AP.</li>
+     *   <li>Unicast {@code GET /oic/p} and (for TVs) {@code :8001/api/v2/} enrichment on matched
+     *       responders.</li>
+     * </ol>
      * Must ONLY be called from a background thread.
      */
-    static List<OcfDeviceInfo> probeLan(Set<String> candidateNormDis, String hintIp) {
+    static List<OcfDeviceInfo> probeLan(Set<String> candidateNormDis,
+                                        Collection<String> hintIps,
+                                        String localIpv4,
+                                        int prefixLength,
+                                        SocketBinder binder) {
         if (candidateNormDis == null || candidateNormDis.isEmpty()) {
             return Collections.emptyList();
         }
@@ -100,58 +122,51 @@ final class DtCoap {
         DatagramSocket sock = null;
         try {
             sock = new DatagramSocket();
-            sock.setSoTimeout(300);
+            if (binder != null) binder.bind(sock);
+            sock.setSoTimeout(250);
 
-            // 1. Send CoAP NON multicast GET /oic/d to 224.0.1.187:5683.
-            // Devices reply unicast to our ephemeral port (no MulticastLock required).
+            // 1. CoAP NON multicast GET /oic/d to 224.0.1.187:5683.
             byte[] mcastReq = buildGetRequest(msgId, token, false, "oic", "d");
             try {
                 InetAddress mcastAddr = InetAddress.getByName(OCF_MULTICAST_IPV4);
                 sock.send(new DatagramPacket(mcastReq, mcastReq.length, mcastAddr, COAP_PORT));
             } catch (Throwable ignored) {
-                // Multicast may fail on cellular/VPN; unicast hint below may still succeed.
+                // Multicast may fail on some APs/VPNs; hint IPs + subnet sweep below cover it.
             }
 
-            // 2. If SmartThings NearbyDeviceItem gave us a LAN IP, also send unicast CON GET /oic/d.
-            if (hintIp != null && !hintIp.isEmpty()) {
-                try {
-                    byte[] uniReq = buildGetRequest((msgId + 1) & 0xffff, token, true, "oic", "d");
-                    InetAddress uniAddr = InetAddress.getByName(hintIp);
-                    sock.send(new DatagramPacket(uniReq, uniReq.length, uniAddr, COAP_PORT));
-                } catch (Throwable ignored) {
+            // 2. Unicast CON GET /oic/d to any known hint IPs (e.g. from NearbyDeviceItem).
+            if (hintIps != null) {
+                for (String hintIp : hintIps) {
+                    if (hintIp == null || hintIp.trim().isEmpty()) continue;
+                    try {
+                        msgId = (msgId + 1) & 0xffff;
+                        byte[] uniReq = buildGetRequest(msgId, token, true, "oic", "d");
+                        InetAddress uniAddr = InetAddress.getByName(hintIp.trim());
+                        sock.send(new DatagramPacket(uniReq, uniReq.length, uniAddr, COAP_PORT));
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
 
-            // 3. Collect replies until deadline or all candidate dis have responded.
-            long deadline = System.currentTimeMillis() + MULTICAST_LISTEN_MS;
-            byte[] buf = new byte[4096];
-            while (System.currentTimeMillis() < deadline && matched.size() < candidateNormDis.size()) {
-                int remaining = (int) Math.max(50, Math.min(300, deadline - System.currentTimeMillis()));
-                sock.setSoTimeout(remaining);
-                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                try {
-                    sock.receive(pkt);
-                } catch (SocketTimeoutException te) {
-                    continue;
-                }
-                byte[] payload = parseResponse(pkt.getData(), pkt.getLength(), token);
-                if (payload == null || payload.length == 0) continue;
-                String srcIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : null;
-                OcfDeviceInfo info = parseOicD(payload, srcIp);
-                if (info == null || info.di == null) continue;
-                String normDi = DtDeviceMatcher.normUuid(info.di);
-                if (normDi != null && candidateNormDis.contains(normDi) && !matched.containsKey(normDi)) {
-                    matched.put(normDi, info);
+            // 3. Collect multicast + hint replies.
+            collectOicDReplies(sock, token, candidateNormDis, matched, MULTICAST_LISTEN_MS);
+
+            // 4. Directed unicast subnet sweep fallback if multicast didn't find all candidates.
+            if (matched.size() < candidateNormDis.size() && localIpv4 != null && !localIpv4.isEmpty()) {
+                List<String> hosts = subnetHosts(localIpv4, prefixLength);
+                if (!hosts.isEmpty()) {
+                    sweepSubnet(sock, hosts, token, msgId + 10, candidateNormDis, matched);
                 }
             }
 
-            // 4. Enrich each matched responder with unicast GET /oic/p (model, firmware, vid).
+            // 5. Enrich each matched responder with unicast GET /oic/p (+ :8001/api/v2/ for TVs).
             for (OcfDeviceInfo info : matched.values()) {
                 if (info.ip == null || info.ip.isEmpty()) continue;
-                byte[] pPayload = unicastGet(sock, info.ip, (msgId = (msgId + 2) & 0xffff), "oic", "p");
+                msgId = (msgId + 2) & 0xffff;
+                byte[] pPayload = unicastGet(sock, info.ip, msgId, "oic", "p");
                 if (pPayload != null) parseOicP(pPayload, info);
                 if (info.isTvCandidate()) {
-                    String tvJson = fetchSamsungTvRestV2(info.ip);
+                    String tvJson = fetchSamsungTvRestV2(info.ip, binder);
                     if (tvJson != null) parseTvRestV2(tvJson, info);
                 }
             }
@@ -161,6 +176,105 @@ final class DtCoap {
             if (sock != null) { try { sock.close(); } catch (Throwable ignored) {} }
         }
         return new ArrayList<>(matched.values());
+    }
+
+    /**
+     * Send CoAP NON {@code GET /oic/d} unicast to every host in {@code hosts} in paced batches,
+     * draining replies between batches and after the sweep, stopping early as soon as all
+     * {@code candidateNormDis} have responded.
+     */
+    private static void sweepSubnet(DatagramSocket sock,
+                                    List<String> hosts,
+                                    byte[] token,
+                                    int startMsgId,
+                                    Set<String> candidateNormDis,
+                                    Map<String, OcfDeviceInfo> matched) {
+        int msgId = startMsgId & 0xffff;
+        for (int i = 0; i < hosts.size() && matched.size() < candidateNormDis.size(); i += SWEEP_BATCH_SIZE) {
+            int end = Math.min(i + SWEEP_BATCH_SIZE, hosts.size());
+            for (int j = i; j < end; j++) {
+                try {
+                    msgId = (msgId + 1) & 0xffff;
+                    byte[] req = buildGetRequest(msgId, token, false, "oic", "d");
+                    InetAddress addr = InetAddress.getByName(hosts.get(j));
+                    sock.send(new DatagramPacket(req, req.length, addr, COAP_PORT));
+                } catch (Throwable ignored) {
+                }
+            }
+            // Brief non-blocking drain between batches to avoid UDP receive buffer overflow.
+            collectOicDReplies(sock, token, candidateNormDis, matched, 30);
+        }
+        if (matched.size() < candidateNormDis.size()) {
+            collectOicDReplies(sock, token, candidateNormDis, matched, SWEEP_DRAIN_MS);
+        }
+    }
+
+    private static void collectOicDReplies(DatagramSocket sock,
+                                           byte[] token,
+                                           Set<String> candidateNormDis,
+                                           Map<String, OcfDeviceInfo> matched,
+                                           int windowMs) {
+        long deadline = System.currentTimeMillis() + windowMs;
+        byte[] buf = new byte[4096];
+        while (System.currentTimeMillis() < deadline && matched.size() < candidateNormDis.size()) {
+            int remaining = (int) Math.max(15, Math.min(200, deadline - System.currentTimeMillis()));
+            try {
+                sock.setSoTimeout(remaining);
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                sock.receive(pkt);
+                byte[] payload = parseResponse(pkt.getData(), pkt.getLength(), token);
+                if (payload == null || payload.length == 0) continue;
+                String srcIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : null;
+                OcfDeviceInfo info = parseOicD(payload, srcIp);
+                if (info == null || info.di == null) continue;
+                String normDi = DtDeviceMatcher.normUuid(info.di);
+                if (normDi != null && candidateNormDis.contains(normDi) && !matched.containsKey(normDi)) {
+                    matched.put(normDi, info);
+                }
+            } catch (SocketTimeoutException te) {
+                // loop checks deadline
+            } catch (Throwable ignored) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Enumerate host IPv4 addresses in the local subnet for directed unicast sweep.
+     * Clamps prefixes wider than /24 (e.g. /16, /22) to the phone's own /24 (max 253 peers)
+     * to keep the sweep fast and bounded. Excludes network, broadcast, and {@code localIpv4} itself.
+     */
+    static List<String> subnetHosts(String localIpv4, int prefixLength) {
+        int ip = parseIpv4(localIpv4);
+        if (ip == 0) return Collections.emptyList();
+        int effPrefix = (prefixLength >= 24 && prefixLength <= 30) ? prefixLength : 24;
+        int mask = (effPrefix == 0) ? 0 : (0xffffffff << (32 - effPrefix));
+        int network = ip & mask;
+        int broadcast = network | ~mask;
+        List<String> out = new ArrayList<>(Math.max(0, broadcast - network - 1));
+        for (int addr = network + 1; addr < broadcast; addr++) {
+            if (addr == ip) continue;
+            out.add(((addr >>> 24) & 0xff) + "." + ((addr >>> 16) & 0xff)
+                    + "." + ((addr >>> 8) & 0xff) + "." + (addr & 0xff));
+        }
+        return out;
+    }
+
+    private static int parseIpv4(String s) {
+        if (s == null) return 0;
+        String[] parts = s.trim().split("\\.");
+        if (parts.length != 4) return 0;
+        int res = 0;
+        for (String p : parts) {
+            try {
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) return 0;
+                res = (res << 8) | v;
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        }
+        return res;
     }
 
     /** Send a single unicast CoAP CON GET and return the 2.05 payload, or null on timeout/error. */
@@ -194,10 +308,11 @@ final class DtCoap {
      * Raw TCP HTTP/1.1 GET {@code /api/v2/} to Samsung Tizen TV port 8001. Using a raw Socket
      * avoids Android's cleartext {@code NetworkSecurityPolicy} restrictions on {@code HttpURLConnection}.
      */
-    private static String fetchSamsungTvRestV2(String ip) {
+    private static String fetchSamsungTvRestV2(String ip, SocketBinder binder) {
         Socket s = null;
         try {
             s = new Socket();
+            if (binder != null) binder.bind(s);
             s.connect(new InetSocketAddress(ip, 8001), TV_REST_TIMEOUT_MS);
             s.setSoTimeout(TV_REST_TIMEOUT_MS);
             OutputStream out = s.getOutputStream();
@@ -381,7 +496,7 @@ final class DtCoap {
             p++;
             while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
             if (p >= json.length()) return null;
-            if (json.charAt(p) != '"') { from = p; continue; } // not a string (e.g. null/object/number)
+            if (json.charAt(p) != '"') { from = p; continue; }
             p++;
             StringBuilder sb = new StringBuilder();
             while (p < json.length()) {
