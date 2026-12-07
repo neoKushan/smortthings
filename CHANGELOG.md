@@ -4,12 +4,6 @@
 
 * add experimental Block Samsung telemetry patch ([64f15c7](https://github.com/neoKushan/smortthings/commit/64f15c7254352304c39c4a928dd579b7413ed839))
 
-## [1.9.0](https://github.com/neoKushan/smortthings/compare/v1.8.1...v1.9.0) (2026-12-07)
-
-### ✨ New Features
-
-* add experimental Block Samsung telemetry patch ([64f15c7](https://github.com/neoKushan/smortthings/commit/64f15c7254352304c39c4a928dd579b7413ed839))
-
 ## [1.8.1](https://github.com/neoKushan/smortthings/compare/v1.8.0...v1.8.1) (2026-12-06)
 
 ### 🐛 Bug Fixes
