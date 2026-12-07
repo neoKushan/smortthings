@@ -1,5 +1,5 @@
 {
-  "created_at": "2026-12-07T15:30:17",
+  "created_at": "2026-12-07T15:35:54",
   "description": "## [1.9.0](https://github.com/neoKushan/smortthings/compare/v1.8.1...v1.9.0) (2026-12-07)\n\n### ✨ New Features\n\n* add experimental Block Samsung telemetry patch ([64f15c7](https://github.com/neoKushan/smortthings/commit/64f15c7254352304c39c4a928dd579b7413ed839))",
   "download_url": "https://github.com/neoKushan/smortthings/releases/download/v1.9.0/patches-1.9.0.mpp",
   "signature_download_url": "",
