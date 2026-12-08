@@ -1,3 +1,9 @@
+## [1.9.1](https://github.com/neoKushan/smortthings/compare/v1.9.0...v1.9.1) (2026-12-08)
+
+### 🐛 Bug Fixes
+
+* resolve CryptoManager via Hilt generatedComponent so extraction works on 1.8.55.6 ([1ec1555](https://github.com/neoKushan/smortthings/commit/1ec1555321f5e7c037355eea13a81af6e4a00cee)), closes [localthings#435](https://github.com/neoKushan/localthings/issues/435)
+
 ## [1.9.0](https://github.com/neoKushan/smortthings/compare/v1.8.1...v1.9.0) (2026-12-07)
 
 ### ✨ New Features
