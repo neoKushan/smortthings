@@ -28,17 +28,19 @@ import biz.kushan.ltkey.patches.shared.Constants.COMPATIBILITY_SMARTTHINGS
  *    and crashes the plugin process. Forcing this false skips that read (the flag only toggles a
  *    cosmetic), so devices open normally.
  *
- * Off by default, and only useful together with "Allow install on Samsung phones". Experimental:
- * developed without a Samsung device to test on.
+ * On by default, alongside "Allow install on Samsung phones". On non-Samsung phones all three nudges
+ * are no-ops (the Samsung gate is already false, there is no Samsung Account app to hand off to, and
+ * the skipped read is cosmetic), so it is harmless there. Confirmed working on Galaxy S23 / S25+ and
+ * on LineageOS.
  */
 @Suppress("unused")
 val samsungLoginPatch = patch(
     name = "Use web login on Samsung phones",
     description = "Lets the re-signed app sign in and open devices on a Samsung phone: forces the " +
         "non-Samsung web Samsung Account login and skips Samsung signature-protected calls the " +
-        "re-signed app can't make. Enable it alongside \"Allow install on Samsung phones\" if login " +
-        "fails or devices crash on open. Unnecessary on non-Samsung phones.",
-    default = false,
+        "re-signed app can't make. On by default, together with \"Allow install on Samsung phones\"; " +
+        "a no-op on non-Samsung phones.",
+    default = true,
 ) {
     compatibleWith(COMPATIBILITY_SMARTTHINGS)
 

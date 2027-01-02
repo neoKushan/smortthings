@@ -22,15 +22,18 @@ import org.w3c.dom.Node
  * a permission another package defines is allowed; only re-defining one is not. The app's own
  * permissions are left untouched, since redeclaring the same package's permissions never conflicts.
  *
- * Off by default: only Samsung-phone users need it, and it changes the manifest.
+ * On by default: Samsung phones cannot install the patched app without it, and on non-Samsung phones
+ * it only strips foreign-namespace permission *declarations* the app cannot use there anyway, so it
+ * is a harmless no-op. This matches the default-on "Fix device discovery on Samsung phones" fix.
  */
 @Suppress("unused")
 val samsungInstallPatch = patch(
     name = "Allow install on Samsung phones",
     description = "Removes duplicate permission declarations that block installing the patched app " +
-        "on Samsung phones (INSTALL_FAILED_DUPLICATE_PERMISSION). Enable this only if the install " +
-        "fails on a Samsung device; it is unnecessary on non-Samsung phones.",
-    default = false,
+        "on Samsung phones (INSTALL_FAILED_DUPLICATE_PERMISSION). On by default; on non-Samsung " +
+        "phones it only strips foreign-namespace declarations the app can't use anyway, so it is a " +
+        "harmless no-op.",
+    default = true,
 ) {
     compatibleWith(COMPATIBILITY_SMARTTHINGS)
 

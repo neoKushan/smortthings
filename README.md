@@ -96,11 +96,14 @@ file in Morphe Manager instead.
    - If a different-signed SmartThings is already installed, Manager will offer to reinstall it;
      your SmartThings login and paired devices are preserved across a same-source update.
 
-> **On a Samsung phone? Enable _both_ of these** (on top of "LocalThings Owner PSK"). They're off by
-> default and do nothing on non-Samsung phones, but a Galaxy needs both to get through install,
-> login, and opening a device — because the app is re-signed and Samsung hard-checks the signature
-> in several places. With these two plus the default-on "Fix device discovery on Samsung phones",
-> you should see **four patches selected in total**:
+> **On a Samsung phone?** A Galaxy needs three extra patches to get through install, login, and
+> opening a device, because the app is re-signed and Samsung hard-checks the signature in several
+> places. **All three are on by default** (and are harmless no-ops on non-Samsung phones), so you
+> normally don't need to touch anything — in the patch list you should see **four patches selected in
+> total**: "LocalThings Owner PSK" plus the three below. If your Manager shows only two, turn on
+> **Expert mode** to reveal and confirm them.
+> - **"Fix device discovery on Samsung phones"** — stops a re-signed-app discovery crash so the app
+>   can find devices to onboard.
 > - **"Allow install on Samsung phones"** — fixes `INSTALL_FAILED_DUPLICATE_PERMISSION` by removing
 >   the duplicate permission *declarations* Samsung's own system apps already own (the app still
 >   *uses* them).
