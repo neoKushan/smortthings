@@ -1,3 +1,9 @@
+## [1.9.2](https://github.com/neoKushan/smortthings/compare/v1.9.1...v1.9.2) (2027-01-02)
+
+### 🐛 Bug Fixes
+
+* enable Samsung install and web-login patches by default ([843070d](https://github.com/neoKushan/smortthings/commit/843070d962777ed321a985e088c347287366f0dd)), closes [#15](https://github.com/neoKushan/smortthings/issues/15)
+
 ## [1.9.1](https://github.com/neoKushan/smortthings/compare/v1.9.0...v1.9.1) (2026-12-08)
 
 ### 🐛 Bug Fixes

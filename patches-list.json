@@ -1,11 +1,11 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file.",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "patches": [
     {
       "name": "Allow install on Samsung phones",
-      "description": "Removes duplicate permission declarations that block installing the patched app on Samsung phones (INSTALL_FAILED_DUPLICATE_PERMISSION). Enable this only if the install fails on a Samsung device; it is unnecessary on non-Samsung phones.",
-      "default": false,
+      "description": "Removes duplicate permission declarations that block installing the patched app on Samsung phones (INSTALL_FAILED_DUPLICATE_PERMISSION). On by default; on non-Samsung phones it only strips foreign-namespace declarations the app can't use anyway, so it is a harmless no-op.",
+      "default": true,
       "category": null,
       "compatiblePackages": [
         {
@@ -263,8 +263,8 @@
     },
     {
       "name": "Use web login on Samsung phones",
-      "description": "Lets the re-signed app sign in and open devices on a Samsung phone: forces the non-Samsung web Samsung Account login and skips Samsung signature-protected calls the re-signed app can't make. Enable it alongside \"Allow install on Samsung phones\" if login fails or devices crash on open. Unnecessary on non-Samsung phones.",
-      "default": false,
+      "description": "Lets the re-signed app sign in and open devices on a Samsung phone: forces the non-Samsung web Samsung Account login and skips Samsung signature-protected calls the re-signed app can't make. On by default, together with \"Allow install on Samsung phones\"; a no-op on non-Samsung phones.",
+      "default": true,
       "category": null,
       "compatiblePackages": [
         {
